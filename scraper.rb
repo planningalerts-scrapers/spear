@@ -6,9 +6,19 @@ Bundler.require
 
 require "scraperwiki"
 require "httparty"
+require "json"
 require "yaml"
 
 class Scraper
+  # Raised when SPEAR still gives no usable response after retrying
+  class RequestError < StandardError; end
+
+  MAX_ATTEMPTS = 3
+  RETRY_DELAY = 5 # seconds, multiplied by the attempt number
+  NETWORK_ERRORS = [
+    Timeout::Error, SocketError, SystemCallError, IOError, OpenSSL::SSL::SSLError,
+  ].freeze
+
   # Password required to get token
   BASIC_AUTH_FOR_TOKEN = "Y2xpZW50YXBwOg=="
   DAYS_WARNING = 270  # 9 months - small rural councils will see few subdivisions
@@ -52,6 +62,24 @@ class Scraper
     ScraperWiki.sqliteexecute("VACUUM")
   end
 
+  # Returns the parsed JSON object, retrying server errors, network errors and non-JSON responses
+  def request_json(verb, url, **options)
+    (1..MAX_ATTEMPTS).each do |attempt|
+      begin
+        response = throttle_block { HTTParty.public_send(verb, url, **options) }
+        parsed = response.parsed_response
+        return parsed if parsed.is_a?(Hash) && response.code < 500 && response.code != 429
+
+        problem = "HTTP #{response.code}"
+      rescue JSON::ParserError, *NETWORK_ERRORS => e
+        problem = "#{e.class}: #{e.message}"
+      end
+      puts "WARNING: attempt #{attempt} of #{MAX_ATTEMPTS} failed for #{url} - #{problem}"
+      sleep(RETRY_DELAY * attempt) if attempt < MAX_ATTEMPTS
+    end
+    raise RequestError, "no usable response from #{url}"
+  end
+
   def applications_page(authority_id, start_row)
     # Getting the most recently submitted applications for the particular authority
     query = {
@@ -79,20 +107,13 @@ class Scraper
     }
 
     application_list_url = "https://www.spear.land.vic.gov.au/spear/api/v1/applicationlist/publicSearch"
-    applications = throttle_block do
-      HTTParty.post(
-        application_list_url,
-        body: query.to_json,
-        headers: headers
-      )
-    end
+    applications = request_json(:post, application_list_url, body: query.to_json, headers: headers)
 
     # Process a page of applications
-    rows = applications&.dig("data", "resultRows")
+    rows = applications.dig("data", "resultRows")
     if rows.nil?
-      puts "ERROR: unable to find rows from #{application_list_url} - aborting this authority"
       puts "DOM element: #{applications.inspect}" if ENV["DEBUG"]
-      return [0, 0]
+      raise RequestError, "unable to find rows from #{application_list_url}"
     end
 
     number_on_page = rows.size
@@ -119,27 +140,23 @@ class Scraper
       # a half-way decent description.
       # This requires two more API calls. Ugh.
       application_url = "https://www.spear.land.vic.gov.au/spear/api/v1/applications/retrieve/#{spear_reference}?publicView=true"
-      result = throttle_block do
-        HTTParty.get(
-          application_url,
-          headers: headers
-        )
-      end
-      application_id = result["data"]&.dig("applicationId")
-      if application_id.nil?
-        puts "ERROR: Missing application_id for #{spear_reference} - skipping record from #{application_url}"
-        puts "HTTParty response: #{result.inspect}" if ENV["DEBUG"]
+      begin
+        result = request_json(:get, application_url, headers: headers)
+        application_id = result["data"]&.dig("applicationId")
+        if application_id.nil?
+          puts "ERROR: Missing application_id for #{spear_reference} - skipping record from #{application_url}"
+          puts "HTTParty response: #{result.inspect}" if ENV["DEBUG"]
+          next
+        end
+        detail_url = "https://www.spear.land.vic.gov.au/spear/api/v1/applications/#{application_id}/summary?publicView=true"
+        detail = request_json(:get, detail_url, headers: headers)
+      rescue RequestError => e
+        puts "ERROR: #{e.message} - skipping #{spear_reference}"
+        @failures << @authority_name
         next
       end
-      detail_url = "https://www.spear.land.vic.gov.au/spear/api/v1/applications/#{application_id}/summary?publicView=true"
-      detail = throttle_block do
-        HTTParty.get(
-          detail_url,
-          headers: headers
-        )
-      end
 
-      unless detail&.dig("data")
+      unless detail["data"]
         puts "ERROR: Missing detail data for #{spear_reference} - skipping record from #{detail_url}"
         puts "HTTParty response: #{detail.inspect}" if ENV["DEBUG"]
         next
@@ -188,13 +205,13 @@ class Scraper
 
   def run
     puts "Getting list of Authorities..."
-    authorities = throttle_block do
-      HTTParty.post(
-        "https://www.spear.land.vic.gov.au/spear/api/v1/site/search",
-        body: '{"data":{"searchType":"publicsearch","searchTypeFilter":"all","searchText":null,"showInactiveSites":false}}',
-        headers: headers
-      )
-    end
+    @failures = []
+    authorities = request_json(
+      :post,
+      "https://www.spear.land.vic.gov.au/spear/api/v1/site/search",
+      body: '{"data":{"searchType":"publicsearch","searchTypeFilter":"all","searchText":null,"showInactiveSites":false}}',
+      headers: headers
+    )
 
     puts "Found #{authorities['data'].size} authorities..."
     counts = {}
@@ -204,6 +221,7 @@ class Scraper
 
       puts "Getting applications for #{authority['name']}..."
       id = authority["id"]
+      @authority_name = authority["name"]
 
       all_applications(id) do |record|
         date_received = Date.parse(record["date_received"])
@@ -224,13 +242,18 @@ class Scraper
         counts[authority["name"]] += 1
         ScraperWiki.save_sqlite(["council_reference"], record)
       end
+    rescue RequestError => e
+      puts "ERROR: #{e.message} - skipping the rest of #{authority['name']}"
+      @failures << authority["name"]
     end
     puts
     puts "Count  Authority"
     puts "-----  --------------------------------------"
     authorities["data"].each do |authority|
       name = authority["name"]
-      if name.include? STATE_PLANNING_MINISTER
+      if @failures.include?(name)
+        puts "#{counts[name] ? format('%5d', counts[name]) : '     '}  #{name} [Incomplete - request failed]"
+      elsif name.include? STATE_PLANNING_MINISTER
         puts "#{counts[name] ? format('%5d', counts[name]) : '  N/A'}  #{name}"
       else
         puts "#{counts[name] ? format('%5d', counts[name]) : '     '}  #{name}#{counts[name] ? '' : " [Not in use since #{most_recent_entry[name] || 'forever'}]"}"
@@ -238,6 +261,8 @@ class Scraper
     end
     puts
     cleanup_old_records
+    abort "ERROR: finished with failed requests, incomplete: #{@failures.uniq.join(', ')}" if @failures.any?
+
     puts "Finished!"
   end
 
@@ -256,15 +281,17 @@ class Scraper
 
   def refresh_token
     puts "Authenticating with SPEAR API..."
-    tokens = throttle_block do
-      HTTParty.post(
-        "https://www.spear.land.vic.gov.au/spear/api/v1/oauth/token",
-        body: "username=public&password=&grant_type=password&client_id=clientapp&scope=spear_rest_api",
-        headers: { "Authorization" => "Basic #{BASIC_AUTH_FOR_TOKEN}" }
-      )
-    end
+    token_url = "https://www.spear.land.vic.gov.au/spear/api/v1/oauth/token"
+    tokens = request_json(
+      :post,
+      token_url,
+      body: "username=public&password=&grant_type=password&client_id=clientapp&scope=spear_rest_api",
+      headers: { "Authorization" => "Basic #{BASIC_AUTH_FOR_TOKEN}" }
+    )
 
-    @access_token = tokens['access_token']
+    @access_token = tokens["access_token"]
+    raise RequestError, "no access token from #{token_url}" if @access_token.nil?
+
     # Set expiry - using 15 minutes to be conservative (you mentioned ~20 min actual)
     @token_expires_at = Time.now + AUTH_TIMEOUT
   end
